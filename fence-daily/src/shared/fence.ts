@@ -1,11 +1,15 @@
-import { DAWN_WORDS, DUSK_WORDS, NOON_WORDS } from './words';
+import { EASY_WORDS, HARD_WORDS, MEDIUM_WORDS } from './words';
 
+/**
+ * The day's three fences: Easy, Medium and Hard. The keys are the original
+ * dawn/noon/dusk ids, kept because saved games and crowd counts use them; they
+ * also pick each fence's lighting scene.
+ */
 export type Slot = 'dawn' | 'noon' | 'dusk';
 
 export type FenceSpec = {
   slot: Slot;
   name: string;
-  emoji: string;
   len: number;
   /** Share of the letter height visible at the start. */
   start: number;
@@ -19,30 +23,27 @@ export const SLOTS: readonly Slot[] = ['dawn', 'noon', 'dusk'];
 const SPECS: Record<Slot, FenceSpec> = {
   dawn: {
     slot: 'dawn',
-    name: 'Dawn',
-    emoji: '🌅',
+    name: 'Easy',
     len: 5,
-    start: 0.35,
+    start: 0.28,
     step: 0.1,
-    words: DAWN_WORDS,
+    words: EASY_WORDS,
   },
   noon: {
     slot: 'noon',
-    name: 'Noon',
-    emoji: '☀️',
+    name: 'Medium',
     len: 6,
-    start: 0.28,
+    start: 0.25,
     step: 0.09,
-    words: NOON_WORDS,
+    words: MEDIUM_WORDS,
   },
   dusk: {
     slot: 'dusk',
-    name: 'Dusk',
-    emoji: '🌙',
+    name: 'Hard',
     len: 7,
     start: 0.22,
     step: 0.08,
-    words: DUSK_WORDS,
+    words: HARD_WORDS,
   },
 };
 
@@ -54,9 +55,6 @@ export const MAX_GUESSES = 6;
 export const MISS_SCORE = 7;
 
 export const specFor = (slot: Slot): FenceSpec => SPECS[slot];
-
-export const specForLength = (len: number): FenceSpec =>
-  FENCES.find((f) => f.len === len) ?? SPECS.dawn;
 
 /** Puzzle #1 is 1 Dec 2026 (UTC). New fences start at midnight UTC for everyone. */
 const LAUNCH = Date.UTC(2026, 11, 1);
@@ -114,10 +112,11 @@ export const isDayDone = (d: DayScores) =>
 export const dayTotal = (d: DayScores) =>
   SLOTS.reduce((sum, s) => sum + (d[s] ?? 0), 0);
 
+/** Fence #9 · 9 guesses / Easy 2/6 · Medium 3/6 · Hard 4/6 */
 export const shareText = (dayNum: number, d: DayScores) =>
   `Fence #${dayNum} · ${dayTotal(d)} guesses\n` +
-  FENCES.map((f) => `${f.emoji} ${scoreLabel(d[f.slot] ?? MISS_SCORE)}`).join(
-    '  '
+  FENCES.map((f) => `${f.name} ${scoreLabel(d[f.slot] ?? MISS_SCORE)}`).join(
+    ' · '
   );
 
 // ---------- stats ----------

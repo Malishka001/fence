@@ -18,12 +18,12 @@ import {
   computeStats,
   dayTotal,
   getToday,
+  isDayDone,
   isMiss,
   msToNextPuzzle,
   scoreLabel,
   shareText,
   specFor,
-  specForLength,
 } from '../shared/fence';
 import { loadDictionary } from '../shared/lookup';
 import type { IsWord } from '../shared/lookup';
@@ -34,10 +34,27 @@ import type {
   Slot,
   Today,
 } from '../shared/fence';
+import type { Crowd } from '../shared/api';
+import {
+  BAR_LABELS,
+  barIndex,
+  betterThan,
+  crowdAverage,
+} from '../shared/crowd';
+import {
+  fetchCrowd,
+  fetchMe,
+  finishedDays,
+  mergeHistory,
+  postComment,
+  sendResult,
+} from './server';
 
 const SAVE_KEY = 'fence-day-v1';
 const HISTORY_KEY = 'fence-history-v1';
 const HELP_KEY = 'fence-help-seen';
+/** The last day this device sent its result to today's crowd. */
+const CROWD_SENT_KEY = 'fence-crowd-sent-v1';
 
 type Game = {
   word: string;
@@ -47,16 +64,14 @@ type Game = {
   won: boolean;
 };
 
-type Active = Slot | 'practice';
 type Phase = 'title' | 'play' | 'done';
 
 /** Where the player is today, so closing and reopening (or expanding) resumes. */
 type Save = {
   day: number;
   phase: Phase;
-  active: Active;
+  active: Slot;
   games: Partial<Record<Slot, Game>>;
-  practice: Game | null;
 };
 
 // ---------- storage (localStorage may be blocked in the webview) ----------
@@ -84,7 +99,6 @@ const writeJson = (key: string, value: unknown) => {
 
 const isSlot = (v: unknown): v is Slot =>
   v === 'dawn' || v === 'noon' || v === 'dusk';
-const isActive = (v: unknown): v is Active => isSlot(v) || v === 'practice';
 const isPhase = (v: unknown): v is Phase =>
   v === 'title' || v === 'play' || v === 'done';
 
@@ -105,7 +119,6 @@ const emptySave = (day: number): Save => ({
   phase: 'title',
   active: 'dawn',
   games: {},
-  practice: null,
 });
 
 const loadSave = (day: number): Save => {
@@ -118,11 +131,9 @@ const loadSave = (day: number): Save => {
       if (g) games[s] = g;
     }
   }
-  const practice = parseGame(v.practice);
-  const active = isActive(v.active) ? v.active : 'dawn';
-  let phase = isPhase(v.phase) ? v.phase : 'title';
-  if (active === 'practice' && !practice) phase = 'title';
-  return { day, phase, active, games, practice };
+  const active = isSlot(v.active) ? v.active : 'dawn';
+  const phase = isPhase(v.phase) ? v.phase : 'title';
+  return { day, phase, active, games };
 };
 
 const loadHistory = (): History => {
@@ -146,6 +157,11 @@ const loadHistory = (): History => {
     out[day] = d;
   }
   return out;
+};
+
+const loadSentDay = (): number | null => {
+  const v = readJson(CROWD_SENT_KEY);
+  return typeof v === 'number' ? v : null;
 };
 
 const helpSeen = () => {
@@ -232,8 +248,8 @@ const isExpanded = () => {
 
 const DROP_MS = 250;
 const PUFF_MS = 500;
-/** How long the solved Dusk fence stays up before the day's result. */
-const DUSK_HOLD_MS = 1600;
+/** How long the solved Hard fence stays up before the day's result. */
+const LAST_HOLD_MS = 1600;
 /** Fence level once a game is over: below the word. */
 const DOWN = 1.3;
 
@@ -252,6 +268,7 @@ const ICON = {
   enter: 'M5 12h13M13 6l6 6-6 6',
   check: 'M5 12.5l4.5 4.5L19 7.5',
   stats: 'M5 20v-6M12 20V5M19 20v-10',
+  comment: 'M5 5h14v10H10l-4 4v-4H5z',
   lock: 'M8 11V8a4 4 0 0 1 8 0v3M6.5 11h11v9h-11z',
   chevron: 'M9.5 6l6 6-6 6',
 };
@@ -481,7 +498,7 @@ const Modal = ({
   );
 };
 
-const DAWN = specFor('dawn');
+const EASY = specFor('dawn');
 
 const HowToPlay = ({ onClose }: { onClose: () => void }) => (
   <Modal title="How to play" onClose={onClose}>
@@ -493,7 +510,7 @@ const HowToPlay = ({ onClose }: { onClose: () => void }) => (
         </p>
         <Board
           word="HELLO"
-          level={DAWN.start}
+          level={EASY.start}
           scene="dawn"
           size="mini"
           label="Letter tops showing over the fence"
@@ -512,7 +529,7 @@ const HowToPlay = ({ onClose }: { onClose: () => void }) => (
         </p>
         <Board
           word="HELLO"
-          level={DAWN.start + DAWN.step * 3}
+          level={EASY.start + EASY.step * 3}
           scene="dawn"
           size="mini"
           label="The fence lowered after three misses"
@@ -520,7 +537,8 @@ const HowToPlay = ({ onClose }: { onClose: () => void }) => (
       </li>
       <li>
         <p>
-          <span className="num">4</span>Three fences a day. Each one is harder.
+          <span className="num">4</span>Three fences a day: Easy, Medium and
+          Hard.
         </p>
       </li>
     </ol>
@@ -577,6 +595,98 @@ const StatsView = ({
       </ul>
       <p className="fine">
         Score is guesses used across the day. A miss counts as 7.
+      </p>
+    </Modal>
+  );
+};
+
+// ---------- today's crowd ----------
+
+const fmt = (n: number) => n.toLocaleString('en-US');
+
+/** "Better than 72% of players", or null when there's nothing to say yet. */
+const standing = (
+  crowd: Crowd | null,
+  scores: DayScores,
+  counted: boolean
+): string | null => {
+  if (!crowd || !isDayDone(scores)) return null;
+  const pct = betterThan(crowd, dayTotal(scores), counted);
+  if (pct !== null) return `Better than ${pct}% of players`;
+  return counted ? "You're the first to finish today" : null;
+};
+
+const CrowdView = ({
+  crowd,
+  scores,
+  counted,
+  onClose,
+}: {
+  crowd: Crowd | null;
+  scores: DayScores;
+  counted: boolean;
+  onClose: () => void;
+}) => {
+  const [tab, setTab] = useState<Slot>('dawn');
+  const avg = crowd ? crowdAverage(crowd) : null;
+  const better = standing(crowd, scores, counted);
+  const counts = crowd ? crowd.dist[tab] : [];
+  const max = Math.max(1, ...counts);
+  const own = scores[tab];
+  const mine = own === undefined ? -1 : barIndex(own);
+
+  return (
+    <Modal title="Today's crowd" onClose={onClose}>
+      {!crowd ? (
+        <p className="crowd-head">Loading…</p>
+      ) : (
+        <div className="crowd-head">
+          <p>
+            {fmt(crowd.players)} played today
+            {avg !== null && ` · average ${avg.toFixed(1)} guesses`}
+          </p>
+          {better && <p className="crowd-better">{better}</p>}
+        </div>
+      )}
+      <div className="tabs" role="tablist" aria-label="Fence">
+        {FENCES.map((f) => (
+          <button
+            key={f.slot}
+            type="button"
+            role="tab"
+            aria-selected={tab === f.slot}
+            className={tab === f.slot ? 'tab on' : 'tab'}
+            onClick={() => setTab(f.slot)}
+          >
+            {f.name}
+          </button>
+        ))}
+      </div>
+      <ol
+        className="dist"
+        role="tabpanel"
+        aria-label={`${specFor(tab).name} guess distribution`}
+      >
+        {BAR_LABELS.map((label, i) => {
+          const n = counts[i] ?? 0;
+          return (
+            <li key={label} className={i === mine ? 'mine' : undefined}>
+              <span className="dist-label">{label}</span>
+              <span className="dist-track">
+                <span
+                  className="dist-bar"
+                  style={{ width: `${Math.max(n / max, 0) * 100}%` }}
+                />
+                <span className="dist-n">{fmt(n)}</span>
+              </span>
+            </li>
+          );
+        })}
+      </ol>
+      <p className="fine">
+        {mine >= 0
+          ? 'Your bar is highlighted. X is a missed fence.'
+          : 'X is a missed fence.'}
       </p>
     </Modal>
   );
@@ -650,32 +760,58 @@ export const App = () => {
   const [today, setToday] = useState<Today>(getToday);
   const [save, setSave] = useState<Save>(() => loadSave(getToday().dayNum));
   const [history, setHistory] = useState<History>(loadHistory);
-  const [modal, setModal] = useState<'help' | 'stats' | null>(null);
+  const [modal, setModal] = useState<'help' | 'stats' | 'crowd' | null>(null);
+  /** Logged-in username; null when logged out or not known yet. */
+  const [me, setMe] = useState<string | null>(null);
+  const [crowd, setCrowd] = useState<Crowd | null>(null);
+  const [sentDay, setSentDay] = useState<number | null>(loadSentDay);
+  /** Today's "Share in comments" progress; a new day starts idle again. */
+  const [commentFor, setCommentFor] = useState<{
+    day: number;
+    state: 'busy' | 'done';
+  } | null>(null);
+  const sending = useRef(false);
   const [guess, setGuess] = useState('');
   const [toast, setToast] = useState<Toast | null>(null);
   const [copied, setCopied] = useState(false);
   const [next, setNext] = useState(nextFencesIn);
-  /** Briefly keep the solved Dusk board on screen before the day's result. */
-  const [duskHold, setDuskHold] = useState(false);
+  /** Briefly keep the solved Hard board on screen before the day's result. */
+  const [lastHold, setLastHold] = useState(false);
   const [expanded] = useState(isExpanded);
   const inputRef = useRef<HTMLInputElement>(null);
   const busy = useRef(false);
+  /** Each toast gets a new key so the same text can show again. */
+  const toastId = useRef(0);
 
   const scores: DayScores = history[today.dayNum] ?? {};
   const nextSlot = SLOTS.find((s) => scores[s] === undefined) ?? null;
   const dayDone = nextSlot === null;
   const { phase, active } = save;
-  const game =
-    active === 'practice'
-      ? (save.practice ?? newGame(today.words.dawn))
-      : gameFor(save, active, today, scores);
-  const spec =
-    active === 'practice' ? specForLength(game.word.length) : specFor(active);
+  const game = gameFor(save, active, today, scores);
+  const spec = specFor(active);
 
   // Save where we are, so reopening (or the expanded view) picks up the same game.
   useEffect(() => {
     writeJson(SAVE_KEY, save);
   }, [save]);
+
+  // Who's playing. Logged in: their saved days fill in this device's history.
+  useEffect(() => {
+    let live = true;
+    fetchMe()
+      .then(({ username, history: saved }) => {
+        if (!live) return;
+        setMe(username);
+        if (Object.keys(saved).length === 0) return;
+        const merged = mergeHistory(loadHistory(), saved);
+        writeJson(HISTORY_KEY, merged);
+        setHistory(merged);
+      })
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, []);
 
   // Coming back (from the expanded view, another tab, or the next day): catch up.
   useEffect(() => {
@@ -684,6 +820,7 @@ export const App = () => {
       setToday((old) => (old.dayNum === t.dayNum ? old : t));
       setSave(loadSave(t.dayNum));
       setHistory(loadHistory());
+      setSentDay(loadSentDay());
       setNext(nextFencesIn());
     };
     const onVis = () => {
@@ -706,7 +843,7 @@ export const App = () => {
 
   // Countdown on the day's result; at midnight UTC, the new fences open.
   useEffect(() => {
-    if (phase !== 'done' || !dayDone || active === 'practice') return;
+    if (phase !== 'done' || !dayDone) return;
     const t = window.setInterval(() => {
       setNext(nextFencesIn());
       const now = getToday();
@@ -716,13 +853,32 @@ export const App = () => {
       }
     }, 30000);
     return () => window.clearInterval(t);
-  }, [phase, dayDone, active, today.dayNum]);
+  }, [phase, dayDone, today.dayNum]);
+
+  // Once the day is done, count it in today's crowd (once per device; the
+  // server also de-duplicates logged-in players). Retries on the next sync.
+  useEffect(() => {
+    const day = today.dayNum;
+    const done = history[day];
+    if (!done || !isDayDone(done) || sentDay === day || sending.current) return;
+    sending.current = true;
+    sendResult(day, done, finishedDays(history))
+      .then((c) => {
+        writeJson(CROWD_SENT_KEY, day);
+        setSentDay(day);
+        if (c) setCrowd(c);
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        sending.current = false;
+      });
+  }, [history, today.dayNum, sentDay]);
 
   useEffect(() => {
-    if (!duskHold) return;
-    const t = window.setTimeout(() => setDuskHold(false), DUSK_HOLD_MS);
+    if (!lastHold) return;
+    const t = window.setTimeout(() => setLastHold(false), LAST_HOLD_MS);
     return () => window.clearTimeout(t);
-  }, [duskHold]);
+  }, [lastHold]);
 
   useEffect(() => {
     if (!toast) return;
@@ -730,7 +886,10 @@ export const App = () => {
     return () => window.clearTimeout(t);
   }, [toast]);
 
-  const say = (text: string) => setToast({ id: Date.now(), text });
+  const say = (text: string) => {
+    toastId.current += 1;
+    setToast({ id: toastId.current, text });
+  };
 
   const closeModal = useCallback(() => {
     markHelpSeen();
@@ -750,10 +909,10 @@ export const App = () => {
     shake();
   };
 
-  const go = (to: Phase, which: Active) => {
+  const go = (to: Phase, which: Slot) => {
     setGuess('');
     setToast(null);
-    setDuskHold(false);
+    setLastHold(false);
     setCopied(false);
     setNext(nextFencesIn());
     setSave((s) => ({ ...s, phase: to, active: which }));
@@ -772,41 +931,20 @@ export const App = () => {
 
   const onPlay = () => openSlot(nextSlot ?? 'dusk');
 
-  const onPractice = () => {
-    const todays = new Set(Object.values(today.words));
-    const f = FENCES[Math.floor(Math.random() * FENCES.length)] ?? DAWN;
-    let word = f.words[0] ?? 'FENCE';
-    for (let i = 0; i < 20; i++) {
-      const w = f.words[Math.floor(Math.random() * f.words.length)];
-      if (w && !todays.has(w)) {
-        word = w;
-        break;
-      }
-    }
-    setSave((s) => ({ ...s, practice: newGame(word) }));
-    go('play', 'practice');
-  };
-
   const setGame = (g: Game) =>
-    setSave((s) =>
-      s.active === 'practice'
-        ? { ...s, practice: g }
-        : { ...s, games: { ...s.games, [s.active]: g } }
-    );
+    setSave((s) => ({ ...s, games: { ...s.games, [s.active]: g } }));
 
   const finish = (g: Game, won: boolean) => {
     const ended: Game = { ...g, done: true, won };
     setGame(ended);
-    if (active !== 'practice') {
-      // Re-read so a result written by the other view is never counted twice.
-      const h = loadHistory();
-      const day: DayScores = { ...(h[today.dayNum] ?? {}) };
-      day[active] ??= won ? g.wrong + 1 : MISS_SCORE;
-      const updated: History = { ...h, [today.dayNum]: day };
-      writeJson(HISTORY_KEY, updated);
-      setHistory(updated);
-      if (active === 'dusk') setDuskHold(true);
-    }
+    // Re-read so a result written by the other view is never counted twice.
+    const h = loadHistory();
+    const day: DayScores = { ...(h[today.dayNum] ?? {}) };
+    day[active] ??= won ? g.wrong + 1 : MISS_SCORE;
+    const updated: History = { ...h, [today.dayNum]: day };
+    writeJson(HISTORY_KEY, updated);
+    setHistory(updated);
+    if (active === 'dusk') setLastHold(true);
     setCopied(false);
     setNext(nextFencesIn());
     setSave((s) => ({ ...s, phase: 'done' }));
@@ -867,6 +1005,22 @@ export const App = () => {
     setCopied(await copyText(shareText(today.dayNum, scores)));
   };
 
+  const comment = commentFor?.day === today.dayNum ? commentFor.state : 'idle';
+
+  const onComment = async () => {
+    if (comment !== 'idle') return;
+    const day = today.dayNum;
+    setCommentFor({ day, state: 'busy' });
+    try {
+      const r = await postComment(day);
+      setCommentFor({ day, state: 'done' });
+      say(r.status === 'already' ? 'Already shared today' : 'Shared');
+    } catch (e) {
+      setCommentFor(null);
+      say(e instanceof Error ? e.message : "Couldn't post your comment");
+    }
+  };
+
   const sizeButton = expanded ? (
     <IconButton
       icon="collapse"
@@ -896,6 +1050,24 @@ export const App = () => {
   );
 
   const dateLine = `#${today.dayNum} · ${today.label}`;
+  const showDay = phase === 'done' && dayDone && !lastHold;
+  const todaysCrowd = crowd?.dayNum === today.dayNum ? crowd : null;
+  const counted = (todaysCrowd?.counted ?? false) || sentDay === today.dayNum;
+
+  // Fresh crowd counts whenever the day's result or the crowd view is up.
+  const wantCrowd = showDay || modal === 'crowd';
+  useEffect(() => {
+    if (!wantCrowd) return;
+    let live = true;
+    fetchCrowd(today.dayNum)
+      .then((c) => {
+        if (live && c) setCrowd(c);
+      })
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [wantCrowd, today.dayNum, sentDay]);
 
   const topbar = (meta: string, help: boolean) => (
     <div className="topbar">
@@ -964,24 +1136,28 @@ export const App = () => {
           >
             How to play
           </button>
-          <button type="button" className="link" onClick={onPractice}>
-            Practice
-          </button>
+          {dayDone && (
+            <button
+              type="button"
+              className="link"
+              onClick={() => setModal('crowd')}
+            >
+              Today's crowd
+            </button>
+          )}
         </div>
       </main>
     );
-  } else if (
-    phase === 'done' &&
-    active !== 'practice' &&
-    dayDone &&
-    !duskHold
-  ) {
+  } else if (showDay) {
     // ---- the day's result ----
     screen = (
       <main className="game">
         {topbar(dateLine, false)}
         <section className="day">
           <h2 className="day-total">Today: {dayTotal(scores)} guesses</h2>
+          <p className="crowd-sum">
+            {standing(todaysCrowd, scores, counted) ?? '\u00a0'}
+          </p>
           <ul className="day-rows">
             {FENCES.map((f) => {
               const score = scores[f.slot] ?? MISS_SCORE;
@@ -1011,8 +1187,29 @@ export const App = () => {
               {copied && <Icon name="check" />}
               Copy result
             </button>
-            <button type="button" className="btn" onClick={onPractice}>
-              Practice
+            {me !== null && (
+              <button
+                type="button"
+                className={comment === 'done' ? 'btn done' : 'btn'}
+                onClick={() => void onComment()}
+                disabled={comment !== 'idle' || sentDay !== today.dayNum}
+              >
+                <Icon name={comment === 'done' ? 'check' : 'comment'} />
+                {comment === 'busy'
+                  ? 'Posting…'
+                  : comment === 'done'
+                    ? 'Shared'
+                    : 'Share in comments'}
+              </button>
+            )}
+          </div>
+          <div className="links">
+            <button
+              type="button"
+              className="link"
+              onClick={() => setModal('crowd')}
+            >
+              Today's crowd
             </button>
           </div>
           <p className="next">{next}</p>
@@ -1021,8 +1218,8 @@ export const App = () => {
     );
   } else {
     // ---- a fence: playing, or just finished ----
-    const score = active === 'practice' ? undefined : scores[active];
-    const meta = `${active === 'practice' ? 'Practice' : spec.name} · ${spec.len} letters`;
+    const score = scores[active];
+    const meta = `${spec.name} · ${spec.len} letters`;
     const nextSpec = nextSlot ? specFor(nextSlot) : null;
     screen = (
       <main className="game">
@@ -1075,7 +1272,7 @@ export const App = () => {
               {spec.name} · {scoreLabel(score)}
             </p>
             <Squares score={score} />
-            {nextSpec && !duskHold && (
+            {nextSpec && !lastHold && (
               <button
                 type="button"
                 className="btn primary wide"
@@ -1084,37 +1281,6 @@ export const App = () => {
                 Next: {nextSpec.name}
               </button>
             )}
-          </section>
-        )}
-
-        {game.done && active === 'practice' && (
-          <section className="res">
-            <p className="verdict">
-              {game.won ? (
-                `Solved in ${game.wrong + 1}`
-              ) : (
-                <>
-                  The word was <b>{game.word}</b>
-                </>
-              )}
-            </p>
-            <Squares score={game.won ? game.wrong + 1 : MISS_SCORE} />
-            <div className="row">
-              <button
-                type="button"
-                className="btn"
-                onClick={() => go('title', active)}
-              >
-                Home
-              </button>
-              <button
-                type="button"
-                className="btn primary"
-                onClick={onPractice}
-              >
-                Practice
-              </button>
-            </div>
           </section>
         )}
       </main>
@@ -1134,6 +1300,14 @@ export const App = () => {
         <StatsView
           history={history}
           today={today.dayNum}
+          onClose={closeModal}
+        />
+      )}
+      {modal === 'crowd' && (
+        <CrowdView
+          crowd={todaysCrowd}
+          scores={scores}
+          counted={counted}
           onClose={closeModal}
         />
       )}
