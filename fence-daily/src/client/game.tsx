@@ -1,48 +1,63 @@
 import './index.css';
 
+import {
+  exitExpandedMode,
+  getWebViewMode,
+  requestExpandedMode,
+} from '@devvit/web/client';
 import { StrictMode, useCallback, useEffect, useRef, useState } from 'react';
-import type { FormEvent, ReactNode } from 'react';
+import type { FormEvent, MouseEvent, ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { drawBoard, ease, makePuffs } from './board';
 import type { Puff } from './board';
-import { WORDS, getToday, msToNextPuzzle } from '../shared/fence';
+import {
+  FENCES,
+  MAX_GUESSES,
+  MISS_SCORE,
+  SLOTS,
+  computeStats,
+  dayTotal,
+  getToday,
+  isMiss,
+  msToNextPuzzle,
+  scoreLabel,
+  shareText,
+  specFor,
+  specForLength,
+} from '../shared/fence';
+import { loadDictionary } from '../shared/lookup';
+import type { IsWord } from '../shared/lookup';
+import type {
+  DayScores,
+  FenceSpec,
+  History,
+  Slot,
+  Today,
+} from '../shared/fence';
 
-const START = 0.2; // share of letter height visible at the start
-const STEP = 0.12; // each wrong guess lowers the fence this much
-const MAXGUESS = 6;
-const STATS_KEY = 'fence-stats-v2';
-
-const today = getToday();
-
-type Result = {
-  won: boolean;
-  /** Guess number the word was found on (1–6); 0 for a loss. */
-  guesses: number;
-  word: string;
-  wrong: number;
-  daily: boolean;
-  num: number;
-};
-
-type Stats = {
-  played: number;
-  wins: number;
-  streak: number;
-  /** dist[i] = wins on guess i + 1 */
-  dist: number[];
-  lastDay: number | null;
-  lastResult: Result | null;
-};
+const SAVE_KEY = 'fence-day-v1';
+const HISTORY_KEY = 'fence-history-v1';
+const HELP_KEY = 'fence-help-seen';
 
 type Game = {
   word: string;
-  daily: boolean;
   wrong: number;
   misses: string[];
   done: boolean;
+  won: boolean;
 };
 
-type Phase = 'title' | 'play' | 'res';
+type Active = Slot | 'practice';
+type Phase = 'title' | 'play' | 'done';
+
+/** Where the player is today, so closing and reopening (or expanding) resumes. */
+type Save = {
+  day: number;
+  phase: Phase;
+  active: Active;
+  games: Partial<Record<Slot, Game>>;
+  practice: Game | null;
+};
 
 // ---------- storage (localStorage may be blocked in the webview) ----------
 
@@ -51,63 +66,137 @@ const isRecord = (v: unknown): v is Record<string, unknown> =>
 const num = (v: unknown): number =>
   typeof v === 'number' && Number.isFinite(v) ? v : 0;
 
-const parseResult = (v: unknown): Result | null => {
-  if (!isRecord(v) || typeof v.word !== 'string' || typeof v.won !== 'boolean')
+const readJson = (key: string): unknown => {
+  try {
+    return JSON.parse(localStorage.getItem(key) ?? 'null');
+  } catch {
+    return null;
+  }
+};
+
+const writeJson = (key: string, value: unknown) => {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // ignore: storage is best-effort
+  }
+};
+
+const isSlot = (v: unknown): v is Slot =>
+  v === 'dawn' || v === 'noon' || v === 'dusk';
+const isActive = (v: unknown): v is Active => isSlot(v) || v === 'practice';
+const isPhase = (v: unknown): v is Phase =>
+  v === 'title' || v === 'play' || v === 'done';
+
+const parseGame = (v: unknown): Game | null => {
+  if (!isRecord(v) || typeof v.word !== 'string' || !Array.isArray(v.misses))
     return null;
   return {
-    won: v.won,
     word: v.word,
-    guesses: num(v.guesses),
     wrong: num(v.wrong),
-    daily: v.daily !== false,
-    num: num(v.num),
+    misses: v.misses.filter((m): m is string => typeof m === 'string'),
+    done: v.done === true,
+    won: v.won === true,
   };
 };
 
-const emptyDist = () => Array.from({ length: MAXGUESS }, () => 0);
+const emptySave = (day: number): Save => ({
+  day,
+  phase: 'title',
+  active: 'dawn',
+  games: {},
+  practice: null,
+});
 
-const loadStats = (): Stats => {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(localStorage.getItem(STATS_KEY) ?? '{}');
-  } catch {
-    raw = {};
+const loadSave = (day: number): Save => {
+  const v = readJson(SAVE_KEY);
+  if (!isRecord(v) || v.day !== day) return emptySave(day);
+  const games: Partial<Record<Slot, Game>> = {};
+  if (isRecord(v.games)) {
+    for (const s of SLOTS) {
+      const g = parseGame(v.games[s]);
+      if (g) games[s] = g;
+    }
   }
-  const o = isRecord(raw) ? raw : {};
-  const dist = emptyDist();
-  if (Array.isArray(o.dist))
-    o.dist.forEach((n: unknown, i) => i < MAXGUESS && (dist[i] = num(n)));
-  return {
-    played: num(o.played),
-    wins: num(o.wins),
-    streak: num(o.streak),
-    dist,
-    lastDay: typeof o.lastDay === 'number' ? o.lastDay : null,
-    lastResult: parseResult(o.lastResult),
-  };
+  const practice = parseGame(v.practice);
+  const active = isActive(v.active) ? v.active : 'dawn';
+  let phase = isPhase(v.phase) ? v.phase : 'title';
+  if (active === 'practice' && !practice) phase = 'title';
+  return { day, phase, active, games, practice };
 };
 
-const saveStats = (st: Stats) => {
+const loadHistory = (): History => {
+  const raw = readJson(HISTORY_KEY);
+  const out: History = {};
+  if (!isRecord(raw)) return out;
+  for (const [k, v] of Object.entries(raw)) {
+    const day = Number(k);
+    if (!Number.isInteger(day) || !isRecord(v)) continue;
+    const d: DayScores = {};
+    for (const s of SLOTS) {
+      const n = v[s];
+      if (
+        typeof n === 'number' &&
+        Number.isInteger(n) &&
+        n >= 1 &&
+        n <= MISS_SCORE
+      )
+        d[s] = n;
+    }
+    out[day] = d;
+  }
+  return out;
+};
+
+const helpSeen = () => {
   try {
-    localStorage.setItem(STATS_KEY, JSON.stringify(st));
+    return localStorage.getItem(HELP_KEY) === '1';
   } catch {
-    // ignore: stats are best-effort
+    return false;
+  }
+};
+
+const markHelpSeen = () => {
+  try {
+    localStorage.setItem(HELP_KEY, '1');
+  } catch {
+    // ignore
   }
 };
 
 // ---------- helpers ----------
 
-const scoreLine = (r: Result) => '🟫'.repeat(r.wrong) + (r.won ? '🟩' : '');
+const newGame = (word: string): Game => ({
+  word,
+  wrong: 0,
+  misses: [],
+  done: false,
+  won: false,
+});
 
-const shareText = (r: Result) => {
-  const tag = r.daily ? `Fence #${r.num}` : 'Fence (practice)';
-  const score = r.won ? `${r.guesses}/${MAXGUESS}` : `X/${MAXGUESS}`;
-  return `${tag} · ${score}\n${scoreLine(r)}`;
+/** Today's game for a fence. The day's results win over a stale save. */
+const gameFor = (
+  save: Save,
+  slot: Slot,
+  today: Today,
+  scores: DayScores
+): Game => {
+  const word = today.words[slot];
+  const saved = save.games[slot];
+  const g = saved && saved.word === word ? saved : newGame(word);
+  const score = scores[slot];
+  if (score === undefined || g.done) return g;
+  return {
+    ...g,
+    done: true,
+    won: !isMiss(score),
+    wrong: isMiss(score) ? MAX_GUESSES : score - 1,
+  };
 };
 
-const nextFenceIn = () => {
+const nextFencesIn = () => {
   const ms = msToNextPuzzle();
-  return `Next fence in ${Math.floor(ms / 36e5)}h ${Math.floor((ms % 36e5) / 6e4)}m`;
+  return `Next fences in ${Math.floor(ms / 36e5)}h ${Math.floor((ms % 36e5) / 6e4)}m`;
 };
 
 const copyText = async (text: string): Promise<boolean> => {
@@ -133,58 +222,64 @@ const copyText = async (text: string): Promise<boolean> => {
   }
 };
 
-const HELP_KEY = 'fence-help-seen';
-
-const helpSeen = () => {
+const isExpanded = () => {
   try {
-    return localStorage.getItem(HELP_KEY) === '1';
+    return getWebViewMode() === 'expanded';
   } catch {
     return false;
   }
 };
 
-const markHelpSeen = () => {
-  try {
-    localStorage.setItem(HELP_KEY, '1');
-  } catch {
-    // ignore
-  }
-};
-
 const DROP_MS = 250;
 const PUFF_MS = 500;
+/** How long the solved Dusk fence stays up before the day's result. */
+const DUSK_HOLD_MS = 1600;
+/** Fence level once a game is over: below the word. */
+const DOWN = 1.3;
 
-/** Where the fence sits: never past 0.8 until the game is over, then below the word. */
-const fenceLevel = (wrong: number, done: boolean) =>
-  done ? 1.3 : START + STEP * Math.min(wrong, MAXGUESS - 1);
+/** Where the fence sits: never past the last step until the game is over. */
+const fenceLevel = (spec: FenceSpec, wrong: number, done: boolean) =>
+  done ? DOWN : spec.start + spec.step * Math.min(wrong, MAX_GUESSES - 1);
 
 // ---------- icons ----------
 
-const Icon = ({ d }: { d: string }) => (
+const ICON = {
+  help: 'M9.5 9.5a2.5 2.5 0 1 1 3.6 2.2c-.7.4-1.1.9-1.1 1.8M12 17v.01',
+  home: 'M4 11l8-7 8 7M6 10v9h12v-9',
+  close: 'M6 6l12 12M18 6L6 18',
+  expand: 'M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7',
+  collapse: 'M20 10h-6V4M4 14h6v6M14 10l7-7M10 14l-7 7',
+  enter: 'M5 12h13M13 6l6 6-6 6',
+  check: 'M5 12.5l4.5 4.5L19 7.5',
+  stats: 'M5 20v-6M12 20V5M19 20v-10',
+  lock: 'M8 11V8a4 4 0 0 1 8 0v3M6.5 11h11v9h-11z',
+  chevron: 'M9.5 6l6 6-6 6',
+};
+
+const Icon = ({
+  name,
+  size = 20,
+}: {
+  name: keyof typeof ICON;
+  size?: number;
+}) => (
   <svg
     viewBox="0 0 24 24"
-    width="24"
-    height="24"
+    width={size}
+    height={size}
     aria-hidden="true"
     focusable="false"
   >
     <path
-      d={d}
+      d={ICON[name]}
       fill="none"
       stroke="currentColor"
-      strokeWidth="3"
+      strokeWidth="2"
       strokeLinecap="round"
       strokeLinejoin="round"
     />
   </svg>
 );
-
-const ICON = {
-  stats: 'M5 20V12M12 20V5M19 20v-5',
-  help: 'M9 9a3 3 0 1 1 4.5 2.6c-.9.5-1.5 1.2-1.5 2.4M12 18.5v.01',
-  home: 'M4 11l8-7 8 7M6 10v9h12v-9',
-  close: 'M6 6l12 12M18 6L6 18',
-};
 
 const IconButton = ({
   icon,
@@ -193,7 +288,7 @@ const IconButton = ({
 }: {
   icon: keyof typeof ICON;
   label: string;
-  onClick: () => void;
+  onClick: (e: MouseEvent<HTMLButtonElement>) => void;
 }) => (
   <button
     type="button"
@@ -201,11 +296,11 @@ const IconButton = ({
     onClick={onClick}
     aria-label={label}
   >
-    <Icon d={ICON[icon]} />
+    <Icon name={icon} />
   </button>
 );
 
-const Plank = ({ state }: { state: 'empty' | 'miss' | 'win' }) => (
+const Plank = ({ state }: { state: 'empty' | 'miss' }) => (
   <svg
     className={`plank ${state}`}
     viewBox="0 0 24 40"
@@ -213,19 +308,44 @@ const Plank = ({ state }: { state: 'empty' | 'miss' | 'win' }) => (
     focusable="false"
   >
     <path d="M2 10 L12 2 L22 10 V38 H2 Z" />
-    {state !== 'empty' && (
-      <>
-        <circle cx="12" cy="15" r="1.6" />
-        <circle cx="12" cy="30" r="1.6" />
-      </>
-    )}
   </svg>
+);
+
+const Planks = ({
+  wrong,
+  small = false,
+}: {
+  wrong: number;
+  small?: boolean;
+}) => (
+  <div
+    className={small ? 'slots small' : 'slots'}
+    aria-label={`${wrong} of ${MAX_GUESSES} guesses used`}
+    role="img"
+  >
+    {Array.from({ length: MAX_GUESSES }, (_, i) => (
+      <Plank key={i} state={i < wrong ? 'miss' : 'empty'} />
+    ))}
+  </div>
+);
+
+/** One square per guess: cedar for a miss, green for the solve. */
+const Squares = ({ score }: { score: number }) => (
+  <div className="squares" aria-hidden="true">
+    {Array.from({ length: Math.min(score, MAX_GUESSES) }, (_, i) => (
+      <i
+        key={i}
+        className={!isMiss(score) && i === score - 1 ? 'sq win' : 'sq miss'}
+      />
+    ))}
+  </div>
 );
 
 // ---------- board ----------
 
 type Anim = {
   word: string;
+  scene: Slot;
   level: number;
   from: number;
   to: number;
@@ -236,17 +356,21 @@ type Anim = {
 const Board = ({
   word,
   level,
-  mini = false,
+  scene,
+  size = 'full',
   label,
 }: {
   word: string;
   level: number;
-  mini?: boolean;
-  label: string;
+  scene: Slot;
+  size?: 'full' | 'mini' | 'thumb';
+  /** Omit for a decorative board. */
+  label?: string;
 }) => {
   const ref = useRef<HTMLCanvasElement>(null);
   const anim = useRef<Anim>({
     word,
+    scene,
     level,
     from: level,
     to: level,
@@ -261,7 +385,7 @@ const Board = ({
     const p = Math.min(1, (now - a.t0) / DROP_MS);
     a.level = a.from + (a.to - a.from) * ease(p);
     const pp = a.puffs.length ? Math.min(1, (now - a.t0) / PUFF_MS) : 1;
-    drawBoard(cv, a.word, a.level, a.puffs, pp);
+    drawBoard(cv, a.word, a.level, a.puffs, pp, a.scene);
     return p < 1 || pp < 1;
   }, []);
 
@@ -271,8 +395,9 @@ const Board = ({
     const reduce = window.matchMedia(
       '(prefers-reduced-motion: reduce)'
     ).matches;
-    if (a.word !== word || reduce) {
+    if (a.word !== word || a.scene !== scene || reduce) {
       a.word = word;
+      a.scene = scene;
       a.from = a.to = a.level = level;
       a.puffs = [];
     } else if (a.to !== level) {
@@ -287,9 +412,9 @@ const Board = ({
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [word, level, paint]);
+  }, [word, scene, level, paint]);
 
-  // Redraw on resize and once the marker font has loaded.
+  // Redraw on resize and once the letter font has loaded.
   useEffect(() => {
     const cv = ref.current;
     if (!cv) return;
@@ -299,55 +424,18 @@ const Board = ({
     const ro = new ResizeObserver(redraw);
     ro.observe(cv);
     if (document.fonts) {
-      document.fonts.load('400 40px "Permanent Marker"').then(redraw, redraw);
+      document.fonts.load('400 40px "Archivo Black"').then(redraw, redraw);
     }
     return () => ro.disconnect();
   }, [paint]);
 
   return (
-    <div className={mini ? 'board mini' : 'board'}>
-      <canvas ref={ref} role="img" aria-label={label} />
-    </div>
-  );
-};
-
-// ---------- stats ----------
-
-const StatsBlock = ({ st, hi }: { st: Stats; hi?: number | undefined }) => {
-  const pct = st.played ? Math.round((100 * st.wins) / st.played) : 0;
-  const max = Math.max(1, ...st.dist);
-  return (
-    <div className="statsblock">
-      <div className="stats">
-        <div>
-          <b>{st.played}</b>
-          <span>Played</span>
-        </div>
-        <div>
-          <b>{pct}</b>
-          <span>Win %</span>
-        </div>
-        <div>
-          <b>{st.streak}</b>
-          <span>Streak</span>
-        </div>
-      </div>
-      <h3>Guess distribution</h3>
-      <div className="dist">
-        {st.dist.map((n, i) => (
-          <div key={i} className="drow">
-            <span>{i + 1}</span>
-            <div className="dbar">
-              <i
-                className={hi === i + 1 ? 'hi' : ''}
-                style={{ width: `${Math.max(9, (100 * n) / max)}%` }}
-              >
-                {n}
-              </i>
-            </div>
-          </div>
-        ))}
-      </div>
+    <div className={size === 'full' ? 'board' : `board ${size}`}>
+      {label ? (
+        <canvas ref={ref} role="img" aria-label={label} />
+      ) : (
+        <canvas ref={ref} aria-hidden="true" />
+      )}
     </div>
   );
 };
@@ -393,85 +481,248 @@ const Modal = ({
   );
 };
 
+const DAWN = specFor('dawn');
+
 const HowToPlay = ({ onClose }: { onClose: () => void }) => (
   <Modal title="How to play" onClose={onClose}>
     <ol className="steps">
       <li>
         <p>
-          <span className="num">1</span>A word is sprayed on the wall. You can
-          see the tops of its letters.
+          <span className="num">1</span>A word is hidden behind the fence. You
+          can see the tops of its letters.
         </p>
         <Board
           word="HELLO"
-          level={START}
-          mini
-          label="Letter tops peeking over the fence"
+          level={DAWN.start}
+          scene="dawn"
+          size="mini"
+          label="Letter tops showing over the fence"
         />
       </li>
       <li>
         <p>
-          <span className="num">2</span>Type your guess. You get 6. Wrong-length
-          words are free.
+          <span className="num">2</span>Guess the word. It has to be a real
+          word.
         </p>
-        <div className="mock">
-          <span className="mock-input">HOTEL</span>
-          <span className="btn primary mock-btn">GUESS</span>
-        </div>
       </li>
       <li>
         <p>
-          <span className="num">3</span>Every wrong guess drops the fence a
-          notch.
+          <span className="num">3</span>Every miss lowers the fence. You get six
+          guesses.
         </p>
         <Board
           word="HELLO"
-          level={START + STEP * 3}
-          mini
-          label="The fence lowered after three wrong guesses"
+          level={DAWN.start + DAWN.step * 3}
+          scene="dawn"
+          size="mini"
+          label="The fence lowered after three misses"
         />
+      </li>
+      <li>
+        <p>
+          <span className="num">4</span>Three fences a day. Each one is harder.
+        </p>
       </li>
     </ol>
     <button type="button" className="btn primary wide" onClick={onClose}>
-      GOT IT
+      Got it
     </button>
   </Modal>
 );
 
-// ---------- app ----------
+const StatsView = ({
+  history,
+  today,
+  onClose,
+}: {
+  history: History;
+  today: number;
+  onClose: () => void;
+}) => {
+  const st = computeStats(history, today);
+  const tiles: [string, string][] = [
+    [String(st.daysPlayed), 'Days played'],
+    [String(st.streak), 'Current streak'],
+    [String(st.bestStreak), 'Best streak'],
+    [
+      st.average === null ? '–' : String(Math.round(st.average * 10) / 10),
+      'Average score',
+    ],
+  ];
+  return (
+    <Modal title="Statistics" onClose={onClose}>
+      <dl className="tiles">
+        {tiles.map(([v, k]) => (
+          <div key={k}>
+            <dt>{k}</dt>
+            <dd>{v}</dd>
+          </div>
+        ))}
+      </dl>
+      <h3 className="sub">Win rate</h3>
+      <ul className="rates">
+        {FENCES.map((f) => {
+          const r = st.perFence[f.slot];
+          const pct = r.played ? Math.round((r.wins / r.played) * 100) : null;
+          return (
+            <li key={f.slot}>
+              <span className="rate-name">{f.name}</span>
+              <span className="bar" aria-hidden="true">
+                <i style={{ width: `${pct ?? 0}%` }} />
+              </span>
+              <span className="rate-pct">{pct === null ? '–' : `${pct}%`}</span>
+            </li>
+          );
+        })}
+      </ul>
+      <p className="fine">
+        Score is guesses used across the day. A miss counts as 7.
+      </p>
+    </Modal>
+  );
+};
 
-const newGame = (word: string, daily: boolean): Game => ({
-  word,
-  daily,
-  wrong: 0,
-  misses: [],
-  done: false,
-});
+// ---------- fence cards ----------
+
+type CardState = 'locked' | 'open' | 'done';
+
+const FenceCard = ({
+  spec,
+  state,
+  game,
+  score,
+  onOpen,
+}: {
+  spec: FenceSpec;
+  state: CardState;
+  game: Game;
+  score: number | undefined;
+  onOpen: () => void;
+}) => {
+  const title = `${spec.name} · ${spec.len} letters`;
+  let status: ReactNode;
+  if (state === 'locked')
+    status = (
+      <span className="status">
+        <Icon name="lock" size={14} />
+        Locked
+      </span>
+    );
+  else if (score !== undefined)
+    status = (
+      <span className="status">
+        {isMiss(score) ? 'Missed' : `Solved in ${score}`}
+      </span>
+    );
+  else status = <Planks wrong={game.wrong} small />;
+
+  return (
+    <button
+      type="button"
+      className={`card ${state}`}
+      onClick={onOpen}
+      disabled={state === 'locked'}
+    >
+      <Board
+        word={state === 'done' ? game.word : ''}
+        level={state === 'done' ? DOWN : 0}
+        scene={spec.slot}
+        size="thumb"
+      />
+      <span className="card-text">
+        <span className="card-title">{title}</span>
+        {status}
+      </span>
+      {state !== 'locked' && (
+        <span className="chev">
+          <Icon name="chevron" size={18} />
+        </span>
+      )}
+    </button>
+  );
+};
+
+// ---------- app ----------
 
 type Toast = { id: number; text: string };
 
 export const App = () => {
-  const [phase, setPhase] = useState<Phase>('title');
-  const [modal, setModal] = useState<'help' | 'stats' | null>(() =>
-    helpSeen() ? null : 'help'
-  );
-  const [game, setGame] = useState<Game>(() => newGame(today.word, true));
-  const [result, setResult] = useState<Result | null>(null);
-  const [stats, setStats] = useState<Stats>(loadStats);
+  const [today, setToday] = useState<Today>(getToday);
+  const [save, setSave] = useState<Save>(() => loadSave(getToday().dayNum));
+  const [history, setHistory] = useState<History>(loadHistory);
+  const [modal, setModal] = useState<'help' | 'stats' | null>(null);
   const [guess, setGuess] = useState('');
   const [toast, setToast] = useState<Toast | null>(null);
   const [copied, setCopied] = useState(false);
-  const [next, setNext] = useState(nextFenceIn);
+  const [next, setNext] = useState(nextFencesIn);
+  /** Briefly keep the solved Dusk board on screen before the day's result. */
+  const [duskHold, setDuskHold] = useState(false);
+  const [expanded] = useState(isExpanded);
   const inputRef = useRef<HTMLInputElement>(null);
+  const busy = useRef(false);
 
-  const playedToday =
-    stats.lastDay === today.dayNum && stats.lastResult !== null;
+  const scores: DayScores = history[today.dayNum] ?? {};
+  const nextSlot = SLOTS.find((s) => scores[s] === undefined) ?? null;
+  const dayDone = nextSlot === null;
+  const { phase, active } = save;
+  const game =
+    active === 'practice'
+      ? (save.practice ?? newGame(today.words.dawn))
+      : gameFor(save, active, today, scores);
+  const spec =
+    active === 'practice' ? specForLength(game.word.length) : specFor(active);
 
-  // No auto-focus on the input: on mobile it pops the keyboard over the fence.
+  // Save where we are, so reopening (or the expanded view) picks up the same game.
   useEffect(() => {
-    if (phase !== 'res') return;
-    const t = window.setInterval(() => setNext(nextFenceIn()), 30000);
+    writeJson(SAVE_KEY, save);
+  }, [save]);
+
+  // Coming back (from the expanded view, another tab, or the next day): catch up.
+  useEffect(() => {
+    const sync = () => {
+      const t = getToday();
+      setToday((old) => (old.dayNum === t.dayNum ? old : t));
+      setSave(loadSave(t.dayNum));
+      setHistory(loadHistory());
+      setNext(nextFencesIn());
+    };
+    const onVis = () => {
+      if (document.visibilityState === 'visible') sync();
+    };
+    window.addEventListener('focus', sync);
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.removeEventListener('focus', sync);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, []);
+
+  // Fetch the guess dictionary for this fence's length as soon as it starts.
+  const wordLen = game.word.length;
+  const playing = phase === 'play' && !game.done;
+  useEffect(() => {
+    if (playing) loadDictionary(wordLen).catch(() => undefined);
+  }, [playing, wordLen]);
+
+  // Countdown on the day's result; at midnight UTC, the new fences open.
+  useEffect(() => {
+    if (phase !== 'done' || !dayDone || active === 'practice') return;
+    const t = window.setInterval(() => {
+      setNext(nextFencesIn());
+      const now = getToday();
+      if (now.dayNum !== today.dayNum) {
+        setToday(now);
+        setSave(emptySave(now.dayNum));
+      }
+    }, 30000);
     return () => window.clearInterval(t);
-  }, [phase]);
+  }, [phase, dayDone, active, today.dayNum]);
+
+  useEffect(() => {
+    if (!duskHold) return;
+    const t = window.setTimeout(() => setDuskHold(false), DUSK_HOLD_MS);
+    return () => window.clearTimeout(t);
+  }, [duskHold]);
 
   useEffect(() => {
     if (!toast) return;
@@ -482,10 +733,8 @@ export const App = () => {
   const say = (text: string) => setToast({ id: Date.now(), text });
 
   const closeModal = useCallback(() => {
-    setModal((m) => {
-      if (m === 'help') markHelpSeen();
-      return null;
-    });
+    markHelpSeen();
+    setModal(null);
   }, []);
 
   const shake = () => {
@@ -496,80 +745,100 @@ export const App = () => {
     el.classList.add('shake');
   };
 
-  const showResult = (r: Result) => {
-    setGame((g) => ({ ...g, word: r.word, done: true }));
-    setResult(r);
-    setCopied(false);
-    setNext(nextFenceIn());
-    setPhase('res');
+  const reject = (text: string) => {
+    say(text);
+    shake();
   };
 
-  const begin = (word: string, daily: boolean) => {
-    setGame(newGame(word, daily));
+  const go = (to: Phase, which: Active) => {
     setGuess('');
     setToast(null);
-    setPhase('play');
+    setDuskHold(false);
+    setCopied(false);
+    setNext(nextFencesIn());
+    setSave((s) => ({ ...s, phase: to, active: which }));
   };
 
-  const onPlay = () => {
-    if (playedToday && stats.lastResult) {
-      const r = stats.lastResult;
-      setGame({ ...newGame(r.word, true), wrong: r.wrong, done: true });
-      showResult(r);
-    } else begin(today.word, true);
+  /** Open a daily fence: play it, or show its result if it's finished. */
+  const openSlot = (slot: Slot) => {
+    if (scores[slot] !== undefined) {
+      go('done', dayDone ? 'dusk' : slot);
+      return;
+    }
+    if (slot !== nextSlot) return; // locked: play in order
+    if (!helpSeen()) setModal('help');
+    go('play', slot);
   };
+
+  const onPlay = () => openSlot(nextSlot ?? 'dusk');
+
+  const onPractice = () => {
+    const todays = new Set(Object.values(today.words));
+    const f = FENCES[Math.floor(Math.random() * FENCES.length)] ?? DAWN;
+    let word = f.words[0] ?? 'FENCE';
+    for (let i = 0; i < 20; i++) {
+      const w = f.words[Math.floor(Math.random() * f.words.length)];
+      if (w && !todays.has(w)) {
+        word = w;
+        break;
+      }
+    }
+    setSave((s) => ({ ...s, practice: newGame(word) }));
+    go('play', 'practice');
+  };
+
+  const setGame = (g: Game) =>
+    setSave((s) =>
+      s.active === 'practice'
+        ? { ...s, practice: g }
+        : { ...s, games: { ...s.games, [s.active]: g } }
+    );
 
   const finish = (g: Game, won: boolean) => {
-    const r: Result = {
-      won,
-      guesses: won ? g.wrong + 1 : 0,
-      word: g.word,
-      wrong: g.wrong,
-      daily: g.daily,
-      num: today.dayNum,
-    };
-    if (g.daily) {
-      const st = loadStats();
-      const yesterday = st.lastDay === today.dayNum - 1;
-      const dist = [...st.dist];
-      if (won) dist[r.guesses - 1] = (dist[r.guesses - 1] ?? 0) + 1;
-      const updated: Stats = {
-        played: st.played + 1,
-        wins: st.wins + (won ? 1 : 0),
-        streak: won ? (yesterday ? st.streak + 1 : 1) : 0,
-        dist,
-        lastDay: today.dayNum,
-        lastResult: r,
-      };
-      saveStats(updated);
-      setStats(updated);
+    const ended: Game = { ...g, done: true, won };
+    setGame(ended);
+    if (active !== 'practice') {
+      // Re-read so a result written by the other view is never counted twice.
+      const h = loadHistory();
+      const day: DayScores = { ...(h[today.dayNum] ?? {}) };
+      day[active] ??= won ? g.wrong + 1 : MISS_SCORE;
+      const updated: History = { ...h, [today.dayNum]: day };
+      writeJson(HISTORY_KEY, updated);
+      setHistory(updated);
+      if (active === 'dusk') setDuskHold(true);
     }
-    showResult(r);
+    setCopied(false);
+    setNext(nextFencesIn());
+    setSave((s) => ({ ...s, phase: 'done' }));
   };
 
-  const onGuess = (e: FormEvent) => {
-    e.preventDefault();
+  const submit = async () => {
     if (game.done) return;
     const v = guess.trim().toUpperCase();
-    const problem = !v
-      ? 'Type a guess first'
-      : !/^[A-Z]+$/.test(v)
-        ? 'Letters only'
-        : v.length !== game.word.length
-          ? `It has ${game.word.length} letters. That one's free!`
-          : null;
-    if (problem) {
-      say(problem);
-      shake();
+    if (!v) return;
+    // Rejected guesses are free: no guess used, the fence stays put.
+    if (v.length !== game.word.length) {
+      reject(`Needs ${game.word.length} letters`);
+      return;
+    }
+    let isWord: IsWord;
+    try {
+      isWord = await loadDictionary(v.length);
+    } catch {
+      reject("Couldn't check that word. Try again.");
+      return;
+    }
+    if (v !== game.word && !isWord(v)) {
+      reject('Not in word list');
       return;
     }
     if (game.misses.includes(v)) {
-      say('Already tried that');
-      shake();
+      reject('Nope');
       return;
     }
     setGuess('');
     if (v === game.word) {
+      say('Got it');
       finish(game, true);
       return;
     }
@@ -578,175 +847,295 @@ export const App = () => {
       wrong: game.wrong + 1,
       misses: [...game.misses, v],
     };
-    setGame(g);
-    if (g.wrong >= MAXGUESS) finish(g, false);
+    if (g.wrong >= MAX_GUESSES) finish(g, false);
     else {
-      const n = MAXGUESS - g.wrong;
-      say(n === 1 ? 'Not it! Last guess' : `Not it! ${n} guesses left`);
+      setGame(g);
+      say('Nope');
     }
   };
 
+  const onGuess = (e: FormEvent) => {
+    e.preventDefault();
+    if (busy.current) return;
+    busy.current = true;
+    void submit().finally(() => {
+      busy.current = false;
+    });
+  };
+
   const onCopy = async () => {
-    if (!result) return;
-    const ok = await copyText(shareText(result));
-    setCopied(ok);
-    say(ok ? 'Copied to clipboard' : 'Could not copy');
+    setCopied(await copyText(shareText(today.dayNum, scores)));
   };
 
-  const onPractice = () => {
-    let i = today.dailyIdx;
-    while (i === today.dailyIdx && WORDS.length > 1)
-      i = Math.floor(Math.random() * WORDS.length);
-    begin(WORDS[i] ?? today.word, false);
-  };
+  const sizeButton = expanded ? (
+    <IconButton
+      icon="collapse"
+      label="Exit full screen"
+      onClick={(e) => {
+        try {
+          exitExpandedMode(e.nativeEvent);
+        } catch {
+          // already inline
+        }
+      }}
+    />
+  ) : (
+    <IconButton
+      icon="expand"
+      label="Full screen"
+      onClick={(e) => requestExpandedMode(e.nativeEvent, 'game')}
+    />
+  );
 
-  const won = result?.won ?? false;
+  const statsButton = (
+    <IconButton
+      icon="stats"
+      label="Statistics"
+      onClick={() => setModal('stats')}
+    />
+  );
+
+  const dateLine = `#${today.dayNum} · ${today.label}`;
+
+  const topbar = (meta: string, help: boolean) => (
+    <div className="topbar">
+      <IconButton
+        icon="home"
+        label="Home"
+        onClick={() => go('title', active)}
+      />
+      <p className="meta">{meta}</p>
+      <div className="tools">
+        {help ? (
+          <IconButton
+            icon="help"
+            label="How to play"
+            onClick={() => setModal('help')}
+          />
+        ) : (
+          statsButton
+        )}
+        {sizeButton}
+      </div>
+    </div>
+  );
+
+  let screen: ReactNode;
+
+  if (phase === 'title') {
+    screen = (
+      <main className="title">
+        <div className="topbar">
+          <span className="spacer" />
+          {statsButton}
+          {sizeButton}
+        </div>
+        <h1 className="logo">FENCE</h1>
+        <p className="meta">{dateLine}</p>
+        <div className="cards">
+          {FENCES.map((f) => {
+            const score = scores[f.slot];
+            const state: CardState =
+              score !== undefined
+                ? 'done'
+                : f.slot === nextSlot
+                  ? 'open'
+                  : 'locked';
+            return (
+              <FenceCard
+                key={f.slot}
+                spec={f}
+                state={state}
+                game={gameFor(save, f.slot, today, scores)}
+                score={score}
+                onOpen={() => openSlot(f.slot)}
+              />
+            );
+          })}
+        </div>
+        <button type="button" className="btn primary play" onClick={onPlay}>
+          {dayDone ? 'See results' : 'Play'}
+        </button>
+        <div className="links">
+          <button
+            type="button"
+            className="link"
+            onClick={() => setModal('help')}
+          >
+            How to play
+          </button>
+          <button type="button" className="link" onClick={onPractice}>
+            Practice
+          </button>
+        </div>
+      </main>
+    );
+  } else if (
+    phase === 'done' &&
+    active !== 'practice' &&
+    dayDone &&
+    !duskHold
+  ) {
+    // ---- the day's result ----
+    screen = (
+      <main className="game">
+        {topbar(dateLine, false)}
+        <section className="day">
+          <h2 className="day-total">Today: {dayTotal(scores)} guesses</h2>
+          <ul className="day-rows">
+            {FENCES.map((f) => {
+              const score = scores[f.slot] ?? MISS_SCORE;
+              const word = today.words[f.slot];
+              return (
+                <li key={f.slot}>
+                  <Board word={word} level={DOWN} scene={f.slot} size="thumb" />
+                  <span className="day-name">
+                    <span>{f.name}</span>
+                    <b>{word}</b>
+                  </span>
+                  <span
+                    className={isMiss(score) ? 'day-score miss' : 'day-score'}
+                  >
+                    {scoreLabel(score)}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+          <div className="row">
+            <button
+              type="button"
+              className={copied ? 'btn primary done' : 'btn primary'}
+              onClick={() => void onCopy()}
+            >
+              {copied && <Icon name="check" />}
+              Copy result
+            </button>
+            <button type="button" className="btn" onClick={onPractice}>
+              Practice
+            </button>
+          </div>
+          <p className="next">{next}</p>
+        </section>
+      </main>
+    );
+  } else {
+    // ---- a fence: playing, or just finished ----
+    const score = active === 'practice' ? undefined : scores[active];
+    const meta = `${active === 'practice' ? 'Practice' : spec.name} · ${spec.len} letters`;
+    const nextSpec = nextSlot ? specFor(nextSlot) : null;
+    screen = (
+      <main className="game">
+        {topbar(meta, true)}
+        <Board
+          word={game.word}
+          level={fenceLevel(spec, game.wrong, game.done)}
+          scene={spec.slot}
+          label={
+            game.done
+              ? `The word was ${game.word}`
+              : 'A word hidden behind a picket fence'
+          }
+        />
+
+        {!game.done && (
+          <>
+            <Planks wrong={game.wrong} />
+            <form className="guess" onSubmit={onGuess}>
+              <input
+                ref={inputRef}
+                value={guess}
+                onChange={(e) =>
+                  setGuess(e.target.value.replace(/[^a-z]/gi, ''))
+                }
+                autoComplete="off"
+                autoCapitalize="characters"
+                autoCorrect="off"
+                spellCheck={false}
+                enterKeyHint="go"
+                aria-label="Your guess"
+              />
+              <button className="btn primary icon" aria-label="Guess">
+                <Icon name="enter" />
+              </button>
+            </form>
+            {game.misses.length > 0 && (
+              <ul className="misses" aria-label="Misses">
+                {game.misses.map((m) => (
+                  <li key={m}>{m}</li>
+                ))}
+              </ul>
+            )}
+          </>
+        )}
+
+        {game.done && score !== undefined && (
+          <section className="res">
+            <p className="verdict">
+              {spec.name} · {scoreLabel(score)}
+            </p>
+            <Squares score={score} />
+            {nextSpec && !duskHold && (
+              <button
+                type="button"
+                className="btn primary wide"
+                onClick={() => openSlot(nextSpec.slot)}
+              >
+                Next: {nextSpec.name}
+              </button>
+            )}
+          </section>
+        )}
+
+        {game.done && active === 'practice' && (
+          <section className="res">
+            <p className="verdict">
+              {game.won ? (
+                `Solved in ${game.wrong + 1}`
+              ) : (
+                <>
+                  The word was <b>{game.word}</b>
+                </>
+              )}
+            </p>
+            <Squares score={game.won ? game.wrong + 1 : MISS_SCORE} />
+            <div className="row">
+              <button
+                type="button"
+                className="btn"
+                onClick={() => go('title', active)}
+              >
+                Home
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                onClick={onPractice}
+              >
+                Practice
+              </button>
+            </div>
+          </section>
+        )}
+      </main>
+    );
+  }
 
   return (
-    <div className="app">
+    <div className={expanded ? 'app expanded' : 'app'}>
       {toast && (
         <div key={toast.id} className="toast" role="status">
           {toast.text}
         </div>
       )}
-
-      {phase === 'title' ? (
-        <main className="title">
-          <div className="topbar">
-            <div className="meta">
-              <b>#{today.dayNum}</b>
-              <span>{today.label}</span>
-            </div>
-            <IconButton
-              icon="stats"
-              label="Statistics"
-              onClick={() => setModal('stats')}
-            />
-          </div>
-          <h1 className="logo">FENCE</h1>
-          <Board
-            word="GUESS"
-            level={START}
-            label="A word hidden behind a picket fence"
-          />
-          <button type="button" className="btn primary play" onClick={onPlay}>
-            {playedToday ? 'SEE RESULT' : 'PLAY'}
-          </button>
-          <button
-            type="button"
-            className="btn wood"
-            onClick={() => setModal('help')}
-          >
-            How to play
-          </button>
-        </main>
-      ) : (
-        <main className="game">
-          <div className="topbar">
-            <IconButton
-              icon="home"
-              label="Back to title"
-              onClick={() => setPhase('title')}
-            />
-            <div className="meta center">
-              <b>{game.daily ? `Fence #${today.dayNum}` : 'Practice'}</b>
-            </div>
-            <IconButton
-              icon="help"
-              label="How to play"
-              onClick={() => setModal('help')}
-            />
-          </div>
-
-          <Board
-            word={game.word}
-            level={fenceLevel(game.wrong, game.done)}
-            label={
-              game.done
-                ? `The word was ${game.word}`
-                : 'A word hidden behind a picket fence'
-            }
-          />
-
-          {phase === 'play' && (
-            <>
-              <div
-                className="slots"
-                aria-label={`${game.wrong} of ${MAXGUESS} guesses used`}
-                role="img"
-              >
-                {Array.from({ length: MAXGUESS }, (_, i) => (
-                  <Plank key={i} state={i < game.wrong ? 'miss' : 'empty'} />
-                ))}
-              </div>
-              <form className="guess" onSubmit={onGuess}>
-                <input
-                  ref={inputRef}
-                  value={guess}
-                  onChange={(e) => setGuess(e.target.value)}
-                  placeholder="YOUR GUESS"
-                  autoComplete="off"
-                  autoCapitalize="characters"
-                  autoCorrect="off"
-                  spellCheck={false}
-                  enterKeyHint="go"
-                  aria-label="Your guess"
-                />
-                <button className="btn primary">GUESS</button>
-              </form>
-              {game.misses.length > 0 && (
-                <ul className="misses" aria-label="Wrong guesses">
-                  {game.misses.map((m) => (
-                    <li key={m}>{m}</li>
-                  ))}
-                </ul>
-              )}
-            </>
-          )}
-
-          {phase === 'res' && result && (
-            <section className="panel res">
-              <div className={won ? 'score' : 'score lose'}>
-                {won ? `${result.guesses}/${MAXGUESS}` : 'Fenced out'}
-              </div>
-              <p className="reveal">
-                <span>{won ? 'You found' : 'The word was'}</span>
-                <b>{result.word}</b>
-              </p>
-              <div className="squares" aria-hidden="true">
-                {Array.from({ length: result.wrong }, (_, i) => (
-                  <i key={i} className="sq miss" />
-                ))}
-                {won && <i className="sq win" />}
-              </div>
-              <div className="row">
-                <button
-                  type="button"
-                  className="btn primary"
-                  onClick={() => void onCopy()}
-                >
-                  {copied ? 'COPIED' : 'COPY'}
-                </button>
-                <button type="button" className="btn wood" onClick={onPractice}>
-                  Practice
-                </button>
-              </div>
-              <StatsBlock
-                st={stats}
-                hi={result.daily && won ? result.guesses : undefined}
-              />
-              <p className="next">{next}</p>
-            </section>
-          )}
-        </main>
-      )}
-
+      {screen}
       {modal === 'help' && <HowToPlay onClose={closeModal} />}
       {modal === 'stats' && (
-        <Modal title="Statistics" onClose={closeModal}>
-          <StatsBlock st={stats} />
-          <p className="next">{nextFenceIn()}</p>
-        </Modal>
+        <StatsView
+          history={history}
+          today={today.dayNum}
+          onClose={closeModal}
+        />
       )}
     </div>
   );

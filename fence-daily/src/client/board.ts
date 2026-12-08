@@ -1,5 +1,6 @@
-// Canvas renderer for the board: a brick wall at dusk with the word sprayed on it,
-// and a cedar picket fence in front. `level` is how far down the fence sits, as a
+// Canvas renderer for the board: a brick wall with the word painted on it and a
+// cedar picket fence in front, lit for dawn, noon or dusk. The layout is the same
+// in every scene; only colour, shadow and weather change. `level` is how far down the fence sits, as a
 // share of the letter height: 0 = fence top level with the letter tops, 1 = level
 // with the baseline. The fence top is measured at the middle of the picket points,
 // so the V notches show a little more and the points a little less.
@@ -14,7 +15,90 @@ const rnd = (i: number, s: number) => {
   return v - Math.floor(v);
 };
 
-const CEDAR = ['#9a5f36', '#a0643a', '#a86b40', '#93592f'];
+export type Scene = 'dawn' | 'noon' | 'dusk';
+
+type Light = {
+  sky: [string, string, string];
+  stars: number;
+  /** Soft glow on the horizon behind the wall: [colour, strength]. */
+  glow: [string, number] | null;
+  /** Brick HSL ranges: base + random spread. */
+  brick: { h: [number, number]; s: [number, number]; l: [number, number] };
+  mortar: string;
+  cap: string;
+  capEdge: string;
+  /** Wash over the wall, top to bottom. */
+  wash: [string, string];
+  shadow: { color: string; blur: number; x: number; y: number };
+  cedar: string[];
+  cedarEdge: [string, string];
+  sheen: string;
+  grass: [string, string, string];
+  groundShade: string;
+  /** Low mist over the foot of the fence. */
+  mist: string | null;
+  dust: string;
+};
+
+const LIGHT: Record<Scene, Light> = {
+  dawn: {
+    sky: ['#9fb4d4', '#d9bfd0', '#f2d3c4'],
+    stars: 0,
+    glow: ['255,226,206', 0.55],
+    brick: { h: [6, 10], s: [16, 8], l: [38, 6] },
+    mortar: '#4a3f45',
+    cap: '#3d3439',
+    capEdge: 'rgba(255,228,220,.45)',
+    wash: ['rgba(236,196,206,.10)', 'rgba(70,78,110,.28)'],
+    shadow: { color: 'rgba(52,44,72,.32)', blur: 10, x: 6, y: 0 },
+    cedar: ['#8e6b55', '#94705a', '#9a765e', '#8a6752'],
+    cedarEdge: ['#7a5b48', '#7e5f4b'],
+    sheen: 'rgba(255,226,220,.10)',
+    grass: ['#4b6449', '#5a7656', '#3d553c'],
+    groundShade: 'rgba(60,64,96,.25)',
+    mist: 'rgba(236,232,242,.34)',
+    dust: '226,214,214',
+  },
+  noon: {
+    sky: ['#3f87cf', '#78b2e4', '#bfdff4'],
+    stars: 0,
+    glow: null,
+    brick: { h: [8, 8], s: [36, 10], l: [40, 7] },
+    mortar: '#6d625a',
+    cap: '#5a4f48',
+    capEdge: 'rgba(255,250,240,.5)',
+    wash: ['rgba(255,244,220,.06)', 'rgba(40,24,16,.10)'],
+    shadow: { color: 'rgba(28,18,10,.5)', blur: 1, x: 3, y: 2 },
+    cedar: ['#a8774d', '#b07f52', '#b98858', '#a2724a'],
+    cedarEdge: ['#8f6442', '#946846'],
+    sheen: 'rgba(255,244,222,.14)',
+    grass: ['#4f7c39', '#62914a', '#41692f'],
+    groundShade: 'rgba(30,40,10,.18)',
+    mist: null,
+    dust: '214,196,170',
+  },
+  dusk: {
+    sky: ['#1c2233', '#4a4352', '#a9786a'],
+    stars: 10,
+    glow: null,
+    brick: { h: [10, 8], s: [16, 8], l: [26, 6] },
+    mortar: '#2f2524',
+    cap: '#272020',
+    capEdge: 'rgba(200,150,120,.3)',
+    wash: ['rgba(169,120,106,.12)', 'rgba(14,16,28,.5)'],
+    shadow: { color: 'rgba(8,8,16,.45)', blur: 8, x: 4, y: 0 },
+    cedar: ['#7f5a3e', '#86603f', '#8c6644', '#7a563a'],
+    cedarEdge: ['#6a4c34', '#6f5039'],
+    sheen: 'rgba(255,230,200,.06)',
+    grass: ['#34452c', '#43573a', '#2b3925'],
+    groundShade: 'rgba(12,10,24,.35)',
+    mist: null,
+    dust: '190,176,160',
+  },
+};
+
+const PAINT = '#ece6da';
+const FONT = '"Archivo Black", "Arial Black", system-ui, sans-serif';
 
 export const makePuffs = (): Puff[] =>
   Array.from({ length: 10 }, () => ({
@@ -29,8 +113,10 @@ export const drawBoard = (
   word: string,
   level: number,
   puffs: Puff[],
-  puffP: number
+  puffP: number,
+  scene: Scene = 'dusk'
 ) => {
+  const L = LIGHT[scene];
   const rect = cv.getBoundingClientRect();
   if (!rect.width || !rect.height) return;
   const dpr = window.devicePixelRatio || 1;
@@ -52,14 +138,29 @@ export const drawBoard = (
 
   // ---- sky ----
   const sky = c.createLinearGradient(0, 0, 0, wallTop);
-  sky.addColorStop(0, '#1f2a44');
-  sky.addColorStop(0.6, '#7a4e63');
-  sky.addColorStop(1, '#f08a4b');
+  sky.addColorStop(0, L.sky[0]);
+  sky.addColorStop(0.6, L.sky[1]);
+  sky.addColorStop(1, L.sky[2]);
   c.fillStyle = sky;
   c.fillRect(0, 0, W, wallTop);
-  c.fillStyle = '#fbefd9';
-  for (let i = 0; i < 16; i++) {
-    c.globalAlpha = 0.25 + rnd(i, 3) * 0.55;
+  if (L.glow) {
+    const [rgb, a] = L.glow;
+    const glow = c.createRadialGradient(
+      W * 0.7,
+      wallTop,
+      0,
+      W * 0.7,
+      wallTop,
+      W * 0.6
+    );
+    glow.addColorStop(0, `rgba(${rgb},${a})`);
+    glow.addColorStop(1, `rgba(${rgb},0)`);
+    c.fillStyle = glow;
+    c.fillRect(0, 0, W, wallTop);
+  }
+  c.fillStyle = '#e8e4dc';
+  for (let i = 0; i < L.stars; i++) {
+    c.globalAlpha = 0.15 + rnd(i, 3) * 0.35;
     c.beginPath();
     c.arc(
       rnd(i, 1) * W,
@@ -75,69 +176,72 @@ export const drawBoard = (
   // ---- brick wall ----
   const bh = Math.max(7, Math.min(15, H / 17));
   const bw = bh * 2.6;
-  c.fillStyle = '#3f2622';
+  c.fillStyle = L.mortar;
   c.fillRect(0, wallTop, W, ground - wallTop);
   for (let row = 0, y = wallTop + 3; y < ground; row++, y += bh) {
     const off = row % 2 ? -bw / 2 : 0;
     for (let col = 0, x = off; x < W; col++, x += bw) {
       const k = row * 31 + col;
-      c.fillStyle = `hsl(${8 + rnd(k, 5) * 10}, ${30 + rnd(k, 6) * 12}%, ${27 + rnd(k, 7) * 9}%)`;
+      const b = L.brick;
+      c.fillStyle = `hsl(${b.h[0] + rnd(k, 5) * b.h[1]}, ${b.s[0] + rnd(k, 6) * b.s[1]}%, ${b.l[0] + rnd(k, 7) * b.l[1]}%)`;
       c.fillRect(x + 1, y + 1, bw - 2, bh - 2);
     }
   }
-  c.fillStyle = '#2e1b18';
+  c.fillStyle = L.cap;
   c.fillRect(0, wallTop - 2, W, 6);
-  c.fillStyle = 'rgba(240,138,75,.55)';
-  c.fillRect(0, wallTop - 2, W, 1.5);
-  const dusk = c.createLinearGradient(0, wallTop, 0, ground);
-  dusk.addColorStop(0, 'rgba(240,138,75,.22)');
-  dusk.addColorStop(1, 'rgba(16,18,40,.5)');
-  c.fillStyle = dusk;
+  c.fillStyle = L.capEdge;
+  c.fillRect(0, wallTop - 2, W, 1);
+  const wash = c.createLinearGradient(0, wallTop, 0, ground);
+  wash.addColorStop(0, L.wash[0]);
+  wash.addColorStop(1, L.wash[1]);
+  c.fillStyle = wash;
   c.fillRect(0, wallTop, W, ground - wallTop);
 
-  // ---- graffiti word ----
+  // ---- painted word: solid, straight, evenly spaced ----
   const letters = [...word];
   const n = Math.max(1, letters.length);
-  let size = Math.min(H * 0.34, (W * 0.84) / (n * 0.7));
-  const setFont = () => {
-    c.font = `400 ${size}px "Permanent Marker", "Marker Felt", cursive`;
-  };
+  let size = Math.min(H * 0.32, (W * 0.84) / (n * 0.8));
+  const gapK = 0.1; // space between letters, as a share of the font size
   const measure = () => {
-    setFont();
+    c.font = `400 ${size}px ${FONT}`;
     const ws = letters.map((ch) => c.measureText(ch).width);
-    return { ws, tot: ws.reduce((a, b) => a + b, 0) + size * 0.06 * (n - 1) };
+    return { ws, tot: ws.reduce((x, y) => x + y, 0) + size * gapK * (n - 1) };
   };
   let m = measure();
-  if (m.tot > W * 0.88) {
-    size *= (W * 0.88) / m.tot;
+  if (m.tot > W * 0.86) {
+    size *= (W * 0.86) / m.tot;
     m = measure();
   }
   const asc = Math.max(
     1,
     ...letters.map((ch) => c.measureText(ch).actualBoundingBoxAscent)
   );
-  const ol = size * 0.05; // outline thickness outside the glyph
   const base = wallTop + (ground - wallTop) * 0.42 + asc / 2;
-  const top = base - asc; // the painted letter, not its outline
+  const top = base - asc;
   const textH = base - top;
-  let x = (W - m.tot) / 2;
-  c.lineJoin = 'round';
   c.textBaseline = 'alphabetic';
+  c.fillStyle = PAINT;
+  let x = (W - m.tot) / 2;
   letters.forEach((ch, k) => {
-    const w = m.ws[k] ?? 0;
-    c.save();
-    c.translate(x + w / 2, base + (rnd(k, 8) - 0.5) * size * 0.04);
-    c.rotate((rnd(k, 9) - 0.5) * 0.07);
-    c.lineWidth = ol * 2;
-    c.strokeStyle = '#1a1630';
-    c.strokeText(ch, -w / 2, 0);
-    c.shadowColor = 'rgba(255,176,120,.45)';
-    c.shadowBlur = size * 0.12;
-    c.fillStyle = '#fbe9c9';
-    c.fillText(ch, -w / 2, 0);
-    c.restore();
-    x += w + size * 0.06;
+    c.fillText(ch, x, base);
+    x += (m.ws[k] ?? 0) + size * gapK;
   });
+  // A faint paint texture: tiny dark specks over the word box. They're close to
+  // the brick colour, so they only show up on the paint.
+  c.save();
+  c.beginPath();
+  c.rect((W - m.tot) / 2, top, m.tot, textH);
+  c.clip();
+  c.fillStyle = 'rgba(60,48,44,.12)';
+  for (let i = 0; i < 260; i++) {
+    c.fillRect(
+      (W - m.tot) / 2 + rnd(i, 15) * m.tot,
+      top + rnd(i, 16) * textH,
+      0.6 + rnd(i, 17),
+      0.6 + rnd(i, 18)
+    );
+  }
+  c.restore();
 
   // ---- picket fence ----
   const fy = top + textH * level;
@@ -162,13 +266,13 @@ export const drawBoard = (
     c.closePath();
   };
 
-  // soft shadow cast on the wall
+  // shadow cast on the wall: long and soft at dawn and dusk, short and hard at noon
   c.save();
-  c.shadowColor = 'rgba(8,6,18,.55)';
-  c.shadowBlur = 6;
-  c.shadowOffsetX = 4;
-  c.shadowOffsetY = 0;
-  c.fillStyle = '#6b3d1f';
+  c.shadowColor = L.shadow.color;
+  c.shadowBlur = L.shadow.blur;
+  c.shadowOffsetX = L.shadow.x;
+  c.shadowOffsetY = L.shadow.y;
+  c.fillStyle = L.cedarEdge[0];
   for (let i = 0; i < count; i++) {
     picket(i);
     c.fill();
@@ -180,19 +284,19 @@ export const drawBoard = (
     const px = x0 + i * pw;
     const s = shoulders[i] ?? fy;
     const g = c.createLinearGradient(px, 0, px + pw, 0);
-    g.addColorStop(0, '#7a4626');
+    g.addColorStop(0, L.cedarEdge[0]);
     g.addColorStop(
       0.45,
-      CEDAR[Math.floor(rnd(i, 11) * CEDAR.length)] ?? '#a0643a'
+      L.cedar[Math.floor(rnd(i, 11) * L.cedar.length)] ?? L.cedarEdge[1]
     );
-    g.addColorStop(1, '#83502c');
+    g.addColorStop(1, L.cedarEdge[1]);
     picket(i);
     c.fillStyle = g;
     c.fill();
 
     c.save();
     c.clip();
-    c.strokeStyle = 'rgba(70,36,16,.35)';
+    c.strokeStyle = 'rgba(50,34,22,.28)';
     c.lineWidth = 1;
     for (let gi = 0; gi < 3; gi++) {
       const gx =
@@ -204,22 +308,22 @@ export const drawBoard = (
       }
       c.stroke();
     }
-    c.fillStyle = 'rgba(255,210,160,.1)';
+    c.fillStyle = L.sheen;
     c.fillRect(px, s - th, pw * 0.35, H);
     c.restore();
 
     picket(i);
-    c.lineWidth = 1.5;
-    c.strokeStyle = '#3d220f';
+    c.lineWidth = 1;
+    c.strokeStyle = 'rgba(30,20,14,.55)';
     c.stroke();
 
     for (const ny of [s + Math.max(8, H * 0.1), s + H * 0.5]) {
       if (ny > ground) continue;
-      c.fillStyle = '#2a1a12';
+      c.fillStyle = '#2a2420';
       c.beginPath();
       c.arc(px + pw / 2, ny, nailR, 0, Math.PI * 2);
       c.fill();
-      c.fillStyle = 'rgba(255,220,180,.45)';
+      c.fillStyle = 'rgba(255,240,220,.25)';
       c.beginPath();
       c.arc(
         px + pw / 2 - nailR * 0.35,
@@ -235,7 +339,7 @@ export const drawBoard = (
   // dust kicked up when the fence drops
   if (puffs.length && puffP < 1) {
     const e = ease(puffP);
-    c.fillStyle = `rgba(214,186,150,${0.55 * (1 - puffP)})`;
+    c.fillStyle = `rgba(${L.dust},${0.4 * (1 - puffP)})`;
     for (const p of puffs) {
       c.beginPath();
       c.arc(
@@ -251,19 +355,30 @@ export const drawBoard = (
 
   // ---- grass ----
   const gshade = c.createLinearGradient(0, ground - H * 0.15, 0, ground);
-  gshade.addColorStop(0, 'rgba(12,10,24,0)');
-  gshade.addColorStop(1, 'rgba(12,10,24,.35)');
+  gshade.addColorStop(0, 'rgba(0,0,0,0)');
+  gshade.addColorStop(1, L.groundShade);
   c.fillStyle = gshade;
   c.fillRect(0, ground - H * 0.15, W, H * 0.15);
-  c.fillStyle = '#3b5d2a';
+  c.fillStyle = L.grass[0];
   c.fillRect(0, ground, W, H - ground);
   for (let gx = 0, i = 0; gx < W; gx += 3, i++) {
     const bl = 3 + rnd(i, 13) * 7;
-    c.fillStyle = rnd(i, 14) > 0.5 ? '#4f7a37' : '#2f4a21';
+    c.fillStyle = rnd(i, 14) > 0.5 ? L.grass[1] : L.grass[2];
     c.beginPath();
     c.moveTo(gx, ground + 2);
     c.lineTo(gx + 1.5, ground - bl);
     c.lineTo(gx + 3, ground + 2);
     c.fill();
+  }
+
+  // ---- low mist (dawn) ----
+  if (L.mist) {
+    const top = ground - H * 0.22;
+    const mist = c.createLinearGradient(0, top, 0, H);
+    mist.addColorStop(0, 'rgba(236,232,242,0)');
+    mist.addColorStop(0.6, L.mist);
+    mist.addColorStop(1, 'rgba(236,232,242,.12)');
+    c.fillStyle = mist;
+    c.fillRect(0, top, W, H - top);
   }
 };

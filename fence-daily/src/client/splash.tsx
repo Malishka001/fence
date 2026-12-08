@@ -3,10 +3,9 @@ import './index.css';
 import { requestExpandedMode } from '@devvit/web/client';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { getToday } from '../shared/fence';
 
-const today = getToday();
-
+// Fallback feed card: only used if the "default" entrypoint in devvit.json is
+// switched back to splash.html (the game normally plays inline).
 export const Splash = () => (
   <div className="splash">
     <div className="wall" aria-hidden="true" />
@@ -14,15 +13,12 @@ export const Splash = () => (
     <div className="grass" aria-hidden="true" />
     <div className="content">
       <h1 className="logo">FENCE</h1>
-      <div className="meta">
-        <b>#{today.dayNum}</b>
-        <span>{today.label}</span>
-      </div>
+      <p className="tagline">Three fences a day. Each one is harder.</p>
       <button
         className="btn primary"
         onClick={(e) => requestExpandedMode(e.nativeEvent, 'game')}
       >
-        PLAY
+        Play
       </button>
     </div>
   </div>
