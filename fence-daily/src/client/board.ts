@@ -1,6 +1,6 @@
 // Canvas renderer for the board: a brick wall with the word painted on it and a
 // cedar picket fence in front, lit for dawn, noon or dusk. The layout is the same
-// in every scene; only colour, shadow and weather change. `level` is how far down the fence sits, as a
+// in every scene; only colour and shadow change. `level` is how far down the fence sits, as a
 // share of the letter height: 0 = fence top level with the letter tops, 1 = level
 // with the baseline. The fence top is measured at the middle of the picket points,
 // so the V notches show a little more and the points a little less.
@@ -27,16 +27,11 @@ type Light = {
   mortar: string;
   cap: string;
   capEdge: string;
-  /** Wash over the wall, top to bottom. */
-  wash: [string, string];
   shadow: { color: string; blur: number; x: number; y: number };
   cedar: string[];
   cedarEdge: [string, string];
-  sheen: string;
   grass: [string, string, string];
   groundShade: string;
-  /** Low mist over the foot of the fence. */
-  mist: string | null;
   dust: string;
 };
 
@@ -49,14 +44,11 @@ const LIGHT: Record<Scene, Light> = {
     mortar: '#4a3f45',
     cap: '#3d3439',
     capEdge: 'rgba(255,228,220,.45)',
-    wash: ['rgba(236,196,206,.10)', 'rgba(70,78,110,.28)'],
     shadow: { color: 'rgba(52,44,72,.32)', blur: 10, x: 6, y: 0 },
     cedar: ['#8e6b55', '#94705a', '#9a765e', '#8a6752'],
     cedarEdge: ['#7a5b48', '#7e5f4b'],
-    sheen: 'rgba(255,226,220,.10)',
     grass: ['#4b6449', '#5a7656', '#3d553c'],
     groundShade: 'rgba(60,64,96,.25)',
-    mist: 'rgba(236,232,242,.34)',
     dust: '226,214,214',
   },
   noon: {
@@ -67,14 +59,11 @@ const LIGHT: Record<Scene, Light> = {
     mortar: '#6d625a',
     cap: '#5a4f48',
     capEdge: 'rgba(255,250,240,.5)',
-    wash: ['rgba(255,244,220,.06)', 'rgba(40,24,16,.10)'],
     shadow: { color: 'rgba(28,18,10,.5)', blur: 1, x: 3, y: 2 },
     cedar: ['#a8774d', '#b07f52', '#b98858', '#a2724a'],
     cedarEdge: ['#8f6442', '#946846'],
-    sheen: 'rgba(255,244,222,.14)',
     grass: ['#4f7c39', '#62914a', '#41692f'],
     groundShade: 'rgba(30,40,10,.18)',
-    mist: null,
     dust: '214,196,170',
   },
   dusk: {
@@ -85,14 +74,11 @@ const LIGHT: Record<Scene, Light> = {
     mortar: '#2f2524',
     cap: '#272020',
     capEdge: 'rgba(200,150,120,.3)',
-    wash: ['rgba(169,120,106,.12)', 'rgba(14,16,28,.5)'],
     shadow: { color: 'rgba(8,8,16,.45)', blur: 8, x: 4, y: 0 },
     cedar: ['#7f5a3e', '#86603f', '#8c6644', '#7a563a'],
     cedarEdge: ['#6a4c34', '#6f5039'],
-    sheen: 'rgba(255,230,200,.06)',
     grass: ['#34452c', '#43573a', '#2b3925'],
     groundShade: 'rgba(12,10,24,.35)',
-    mist: null,
     dust: '190,176,160',
   },
 };
@@ -191,11 +177,6 @@ export const drawBoard = (
   c.fillRect(0, wallTop - 2, W, 6);
   c.fillStyle = L.capEdge;
   c.fillRect(0, wallTop - 2, W, 1);
-  const wash = c.createLinearGradient(0, wallTop, 0, ground);
-  wash.addColorStop(0, L.wash[0]);
-  wash.addColorStop(1, L.wash[1]);
-  c.fillStyle = wash;
-  c.fillRect(0, wallTop, W, ground - wallTop);
 
   // ---- painted word: solid, straight, evenly spaced ----
   const letters = [...word];
@@ -308,8 +289,6 @@ export const drawBoard = (
       }
       c.stroke();
     }
-    c.fillStyle = L.sheen;
-    c.fillRect(px, s - th, pw * 0.35, H);
     c.restore();
 
     picket(i);
@@ -371,14 +350,4 @@ export const drawBoard = (
     c.fill();
   }
 
-  // ---- low mist (dawn) ----
-  if (L.mist) {
-    const top = ground - H * 0.22;
-    const mist = c.createLinearGradient(0, top, 0, H);
-    mist.addColorStop(0, 'rgba(236,232,242,0)');
-    mist.addColorStop(0.6, L.mist);
-    mist.addColorStop(1, 'rgba(236,232,242,.12)');
-    c.fillStyle = mist;
-    c.fillRect(0, top, W, H - top);
-  }
 };
